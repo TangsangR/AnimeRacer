@@ -4,6 +4,18 @@ A tiny cel-shaded anime street racer I built for fun and practice — no engine,
 
 I wanted to make something cool from scratch, mess around with game dev basics, and see how far I could push a simple native Windows build. Also grabbed some free car models from [Pixabay](https://pixabay.com/) to get the garage rolling. Big W for free assets.
 
+## Quick start (no build needed)
+
+Want to just play it?
+
+1. Clone/download this repo
+2. Keep `AnimeRacer.exe` and the `assets/` folder together
+3. Run `AnimeRacer.exe`
+
+That’s it. No installer, no extra DLL circus. Just launch and race. 🏁
+
+> Windows build. If a model fails to load for some reason, the game falls back to a built-in boxy car so it still runs.
+
 ## What’s in the game
 
 - **5 tracks** with their own mood: City Highway, Sakura Pass, Sunset Beach, Neon Night, Storm Ridge
@@ -30,9 +42,9 @@ I wanted to make something cool from scratch, mess around with game dev basics, 
 
 **Pro tip:** hold a drift, charge that nitro, let go, and enjoy the mini-turbo. 😤
 
-## Build it yourself
+## Build it yourself (optional)
 
-This project is built with `g++` (MinGW-w64 / MSYS2 UCRT64) on Windows.
+If you want to tweak stuff and rebuild, you’ll need `g++` (MinGW-w64 / MSYS2 UCRT64) on Windows.
 
 From the project folder:
 
@@ -50,11 +62,9 @@ g++ -std=c++17 -O2 -mwindows -static-libgcc -static-libstdc++ ^
   -lopengl32 -lglu32 -lwinmm -luser32 -lgdi32 -lkernel32
 ```
 
-## Run it
+## Save data
 
-- Launch `AnimeRacer.exe` from this folder
-- Keep `assets\models` next to the executable
-- The game creates/updates `save_data.json` for coins, unlocks, settings, best laps, etc.
+The game creates/updates `save_data.json` for coins, unlocks, settings, best laps, etc. (local progress stuff).
 
 ## Project layout
 
@@ -63,6 +73,7 @@ assets/models/   # car models (.glb)
 deps/            # small dependencies (like stb_truetype)
 src/             # game code (window, render, game logic, audio, glb/json helpers)
 build.bat        # Windows build script
+AnimeRacer.exe   # prebuilt Windows executable (ready to run)
 ```
 
 ## Assets / credits
@@ -74,7 +85,7 @@ build.bat        # Windows build script
   - `ergoninane-fast-72.glb`
   - `ergoninane-fast-74.glb`
 
-If you swap models, keep the same names or update the code. If a model fails to load, the game falls back to a built-in boxy car so it still runs.
+If you swap models, keep the same names or update the code.
 
 ## Why this exists
 
