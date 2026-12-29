@@ -8,13 +8,13 @@ I wanted to make something cool from scratch, mess around with game dev basics, 
 
 Want to just play it?
 
-1. Clone/download this repo
-2. Keep `AnimeRacer.exe` and the `assets/` folder together
-3. Run `AnimeRacer.exe`
+**Option A — installer:** grab `dist/AnimeRacer-Setup-1.1.0.exe` (or the release asset) and run it. It installs the game, adds a Start Menu shortcut and a desktop icon, and comes with an uninstaller.
 
-That’s it. No installer, no extra DLL circus. Just launch and race. 🏁
+**Option B — portable:** keep `AnimeRacer.exe` and the `assets/` folder together and run `AnimeRacer.exe`.
 
-> Windows build. If a model fails to load for some reason, the game falls back to a built-in boxy car so it still runs.
+That’s it. No extra DLL circus. Just launch and race. 🏁
+
+> Windows 7 SP1 or newer, 64-bit recommended. If a model fails to load for some reason, the game falls back to a built-in boxy car so it still runs.
 
 ## What’s in the game
 
@@ -23,7 +23,8 @@ That’s it. No installer, no extra DLL circus. Just launch and race. 🏁
 - **Arcade racing feel**: drift to charge nitro, pop a mini-turbo, and yeet around corners
 - **Full little game loop**: main menu, track select, garage/shop, settings, pause, results, save data
 - **Toon-ish look**: flat colors, bold outlines, chunky scenery, speed lines, smoke puffs
-- **Procedural SFX**: engine/boost/crash/click sounds generated in code (no audio files needed)
+- **Procedural soundtrack**: a full in-code music engine (bass, arpeggio, drums) with its own theme per track, plus engine/boost/crash/click sounds — all synthesised at runtime, still zero audio files
+- **Speed you can feel**: dynamic FOV, camera pull-back and shake, radial speed streaks, pitch-tracked engine tone
 - **Lightweight build**: native Win32 app, no engine, no extra DLL drama
 
 ## Controls
@@ -38,9 +39,29 @@ That’s it. No installer, no extra DLL circus. Just launch and race. 🏁
 | Pause / resume | `Esc` |
 | Restart race (pause menu) | `R` |
 | Toggle fullscreen | `F11` |
-| Menus | Mouse, or `Enter` for Play |
+| Menus | Mouse, or `Up`/`Down` + `Enter` · `Left`/`Right` on sliders and track cards |
 
 **Pro tip:** hold a drift, charge that nitro, let go, and enjoy the mini-turbo. 😤
+
+## Make the installer (optional)
+
+An [Inno Setup](https://jrsoftware.org/isdl.php) 6 script ships in `installer.iss`.
+
+```bat
+make_setup.bat
+```
+
+That compiles `installer.iss` and drops `dist\AnimeRacer-Setup-<version>.exe` next to the project. Bump `MyAppVersion` at the top of the `.iss` for a new release.
+
+## Make the installer (optional)
+
+An [Inno Setup](https://jrsoftware.org/isdl.php) 6 script ships in `installer.iss`.
+
+```bat
+make_setup.bat
+```
+
+That compiles `installer.iss` and drops `dist\AnimeRacer-Setup-<version>.exe` next to the project. Bump `MyAppVersion` at the top of the `.iss` for a new release.
 
 ## Build it yourself (optional)
 

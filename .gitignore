@@ -1,5 +1,16 @@
-﻿save_data.json
+save_data.json
 *.obj
 *.pdb
 *.ilk
 .vs/
+
+# local dev / agent scratch (freepi screenshots, temp atlases, audio previews)
+.freepi/
+shots/
+tmp_atlas/
+audio_preview/
+tools/
+
+# installer build output
+dist/
+installer/
