@@ -1,6 +1,57 @@
 #include "game.h"
 #include <windows.h>
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+void writeBMP(const char* path, int w, int h, const std::vector<unsigned char>& rgb) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return;
+    int rowSize = w * 3;
+    int pad = (4 - rowSize % 4) % 4;
+    int dataSize = (rowSize + pad) * h;
+    unsigned char hdr[54] = {'B', 'M'};
+    int total = 54 + dataSize;
+    std::memcpy(hdr + 2, &total, 4);
+    hdr[10] = 54; hdr[14] = 40;
+    std::memcpy(hdr + 18, &w, 4); std::memcpy(hdr + 22, &h, 4);
+    hdr[26] = 1; hdr[28] = 24;
+    std::memcpy(hdr + 34, &dataSize, 4);
+    f.write((const char*)hdr, 54);
+    std::vector<unsigned char> row(rowSize + pad, 0);
+    for (int y = 0; y < h; ++y) {
+        const unsigned char* src = rgb.data() + (size_t)y * w * 3;
+        for (int x = 0; x < w; ++x) {
+            row[x * 3 + 0] = src[x * 3 + 2];
+            row[x * 3 + 1] = src[x * 3 + 1];
+            row[x * 3 + 2] = src[x * 3 + 0];
+        }
+        f.write((const char*)row.data(), rowSize + pad);
+    }
+}
+
+int keyFromName(const std::string& n) {
+    if (n == "W") return 'W';
+    if (n == "A") return 'A';
+    if (n == "S") return 'S';
+    if (n == "D") return 'D';
+    if (n == "SHIFT") return VK_SHIFT;
+    if (n == "SPACE") return VK_SPACE;
+    if (n == "UP") return VK_UP;
+    if (n == "DOWN") return VK_DOWN;
+    if (n == "LEFT") return VK_LEFT;
+    if (n == "RIGHT") return VK_RIGHT;
+    if (n == "ENTER") return VK_RETURN;
+    if (n == "ESC") return VK_ESCAPE;
+    return 0;
+}
+}
 
 namespace {
 Game game;
@@ -66,11 +117,40 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int cmdShow) {
     game.r.resize(w, h - 40);
     game.init(hwnd);
 
+    // Dev-only deterministic screenshot harness. Enabled only when AR_SHOT is set.
+    if (const char* shotPath = std::getenv("AR_SHOT")) {
+        std::string screen = std::getenv("AR_SCREEN") ? std::getenv("AR_SCREEN") : "menu";
+        int level = std::getenv("AR_LEVEL") ? std::atoi(std::getenv("AR_LEVEL")) : 0;
+        int frames = std::getenv("AR_FRAMES") ? std::atoi(std::getenv("AR_FRAMES")) : 20;
+        game.debugSetScreen(screen, level);
+        if (const char* keys = std::getenv("AR_KEYS")) {
+            std::stringstream ss(keys);
+            std::string k;
+            while (std::getline(ss, k, ',')) {
+                int vk = keyFromName(k);
+                if (vk) game.in.keys[vk] = true;
+            }
+        }
+        for (int i = 0; i < frames; ++i) {
+            game.update(1.0f / 60.0f);
+            game.draw();
+        }
+        int vw = game.r.W, vh = game.r.H;
+        std::vector<unsigned char> pix((size_t)vw * vh * 3);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadBuffer(GL_BACK);
+        glReadPixels(0, 0, vw, vh, GL_RGB, GL_UNSIGNED_BYTE, pix.data());
+        writeBMP(shotPath, vw, vh, pix);
+        game.r.swap();
+        game.shutdown();
+        game.r.shutdown();
+        DestroyWindow(hwnd);
+        return 0;
+    }
+
     LARGE_INTEGER freq, prev, now;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&prev);
-    double acc = 0;
-    const double step = 1.0 / 60.0;
     MSG msg{};
     bool running = true;
     while (running) {
@@ -83,10 +163,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int cmdShow) {
         QueryPerformanceCounter(&now);
         double dt = (double)(now.QuadPart - prev.QuadPart) / freq.QuadPart;
         prev = now;
-        if (dt > 0.25) dt = 0.25;
-        acc += dt;
-        int n = 0;
-        while (acc >= step && n++ < 5) { game.update((float)step); acc -= step; }
+        // Drive the simulation with the real frame time (clamped) instead of a
+        // fixed 1/60 accumulator. On a 75/144 Hz display that removes the
+        // stutter you get from rendering between fixed steps, and it keeps the
+        // controls feeling attached to the screen.
+        if (dt > 0.05) dt = 0.05;      // never step more than 50 ms at once
+        if (dt < 0.0001) dt = 0.0001;
+        game.update((float)dt);
         game.draw();
         game.r.swap();
         game.in.click = false;

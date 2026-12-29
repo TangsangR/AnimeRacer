@@ -38,6 +38,9 @@ public:
     void shutdown();
     void onKey(int vk, bool down);
 
+    // Dev-only automation hook (used by the AR_SHOT screenshot harness).
+    void debugSetScreen(const std::string& screen, int level = 0);
+
 private:
     struct Impl;
     Impl* p = nullptr;

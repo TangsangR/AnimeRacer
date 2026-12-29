@@ -6,7 +6,7 @@
 #include "glb.h"
 
 struct Color { float r = 1, g = 1, b = 1; };
-inline Color rgb(float r, float g, float b) { return { r, g, b }; }
+constexpr Color rgb(float r, float g, float b) { return Color{ r, g, b }; }
 
 // Plain client-side vertex arrays: OpenGL 1.1 only, no VBO extension loading,
 // no extra DLLs, and small enough that memory stays tiny.
@@ -24,6 +24,10 @@ public:
     int W = 1280, H = 720;
     GLuint fontTex = 0;
     void* fontData = nullptr; // stbtt baked chars
+    float fogStart = 150.0f, fogEnd = 420.0f;
+    float curFov = 68.0f;      // vertical fov of the active 3D view
+    float skyHorizon = 0.55f;  // where the sky starts fading to the zenith (0=bottom,1=top)
+    void setFog(float start, float end) { fogStart = start; fogEnd = end; }
     float camRight[3] = {1, 0, 0};
     float camUp[3] = {0, 1, 0};
 
@@ -33,6 +37,9 @@ public:
     void swap();
 
     void begin3D(Color skyTop, Color skyBottom, float fov = 68.0f);
+    // Same as begin3D but confined to a rectangle given in 1280x720 UI space
+    // (top-left origin). Lets a menu show a live 3D preview inside a panel.
+    void begin3DView(Color skyTop, Color skyBottom, float fov, float x, float y, float w, float h);
     void setCamera(float ex, float ey, float ez, float tx, float ty, float tz);
     void begin2D();
 

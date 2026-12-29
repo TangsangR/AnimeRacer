@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -177,6 +178,7 @@ struct Track {
     TrackDef def;
     std::vector<V2> wp, dir;
     Mesh ground, road, props;
+    float bx0 = 0, bx1 = 0, bz0 = 0, bz1 = 0;   // waypoint bounds, for map framing
     int count() const { return (int)wp.size(); }
     void build(Renderer& R) {
         const int SUB = 10, n = (int)def.ctrl.size();
@@ -189,11 +191,19 @@ struct Track {
             }
         for (size_t i = 0; i < wp.size(); ++i)
             dir.push_back(normalized(wp[(i + 1) % wp.size()] - wp[(i + wp.size() - 1) % wp.size()]));
+        bx0 = bz0 = 1e9f; bx1 = bz1 = -1e9f;
+        for (const V2& w : wp) {
+            bx0 = std::min(bx0, w.x); bx1 = std::max(bx1, w.x);
+            bz0 = std::min(bz0, w.z); bz1 = std::max(bz1, w.z);
+        }
 
         // Ground checker, low cost: a single flat mesh.
         MB g;
-        for (int x = -320; x < 320; x += 40)
-            for (int z = -320; z < 320; z += 40)
+        // One huge far plane under the checker so the horizon never shows a
+        // hard edge of the tile grid � the fog swallows it.
+        g.quad({-1600, -1600}, {1600, -1600}, {1600, 1600}, {-1600, 1600}, -0.14f, def.groundB);
+        for (int x = -440; x < 440; x += 40)
+            for (int z = -440; z < 440; z += 40)
                 g.quad({(float)x,(float)z}, {(float)(x+40),(float)z},
                        {(float)(x+40),(float)(z+40)}, {(float)x,(float)(z+40)}, -0.08f,
                        ((x / 40 + z / 40) & 1) ? def.groundA : def.groundB);
@@ -341,7 +351,10 @@ struct Game::Impl {
 
     TrackDef defs[5];
     Track track;
+    int builtLevel = -1;
     Model models[4];
+    Mesh carMeshes[4][6];          // uploadCar results, cached per model+paint
+    bool carMeshDone[4][6]{};
     Mesh showMesh;
     std::vector<Racer> racers;
     Particle pool[160];
@@ -350,7 +363,11 @@ struct Game::Impl {
     int level = 0;
     float raceTime = 0;
     float camX = 0, camZ = -20;
+    float camFov = 64.0f, camShake = 0.0f, camPull = 0.0f;
+    float lastDt = 1.0f / 60.0f;
     bool prevKeys[256]{};
+    int focus = 0;             // keyboard-focused control on the current screen
+    bool kbActivate = false;   // Enter/Space was pressed this frame
     bool prevFullscreen = false;
     int lastPlace = 1;
     int earned = 0;
@@ -359,6 +376,18 @@ struct Game::Impl {
     Impl(Game& game) : g(game), R(game.r), inp(game.in), SV(game.save) {}
 
     bool pressed(int vk) const { return inp.keys[vk] && !prevKeys[vk]; }
+
+    void setState(GameState s) { g.state = s; focus = 0; kbActivate = false; }
+
+    // Recolouring a 10k-triangle model every time the paint changed was slow
+    // enough to hitch the garage; the result only depends on model + paint.
+    const Mesh& carMesh(int model, int paint) {
+        if (!carMeshDone[model][paint]) {
+            carMeshes[model][paint] = R.uploadCar(models[model], PAINT[paint]);
+            carMeshDone[model][paint] = true;
+        }
+        return carMeshes[model][paint];
+    }
 
     void init(HWND hwnd) {
         loadGame(SV);
@@ -376,7 +405,8 @@ struct Game::Impl {
         }
         track.def = defs[0];
         track.build(R);
-        showMesh = R.uploadCar(models[CARS[SV.selectedCar].model], PAINT[SV.selectedColor]);
+        builtLevel = 0;
+        showMesh = carMesh(CARS[SV.selectedCar].model, SV.selectedColor);
         audioInit();
         audioSetVolumes(SV.masterVolume / 100.0f, SV.sfxVolume / 100.0f);
         prevFullscreen = SV.fullscreen != 0;
@@ -406,18 +436,21 @@ struct Game::Impl {
 
     void spawnSmoke(V2 pos, Color c, float size) {
         Particle& p = pool[particleHead++ % 160];
-        p.p = pos; p.y = 0.5f;
-        p.vx = (std::sin((float)particleHead) * 1.5f);
-        p.vz = (std::cos((float)particleHead * 1.3f) * 1.5f);
-        p.vy = 1.4f;
-        p.life = p.maxLife = 0.7f;
+        p.p = pos; p.y = 0.35f;
+        p.vx = (std::sin((float)particleHead) * 1.1f);
+        p.vz = (std::cos((float)particleHead * 1.3f) * 1.1f);
+        p.vy = 1.1f;
+        p.life = p.maxLife = 0.55f;
         p.size = size; p.c = c;
     }
 
     void startRace(int lvl) {
         level = clampf(lvl, 0, SV.unlockedLevels - 1);
-        track.def = defs[level];
-        track.build(R);
+        if (builtLevel != level) {
+            track.def = defs[level];
+            track.build(R);          // geometry only depends on the track
+            builtLevel = level;
+        }
         raceTime = 0;
         racers.clear();
         floats.clear();
@@ -425,25 +458,33 @@ struct Game::Impl {
             Racer c{};
             c.ai = i > 0;
             c.car = i == 0 ? SV.selectedCar : (level + i * 2) % 6;
-            c.color = i == 0 ? PAINT[SV.selectedColor]
-                             : PAINT[(level + i + 2) % 6];
+            int paintIdx = i == 0 ? SV.selectedColor : (level + i + 2) % 6;
+            c.color = PAINT[paintIdx];
             c.skill = defs[level].aiSkill * (0.94f + i * 0.025f);
-            int startSlot = i;
+            // Two-by-two grid: the two fastest slots on the front row, the player
+            // and one rival behind them. Everything stays in front of the chase
+            // camera, which used to sit inside the back row.
+            bool frontRow = (i == 1 || i == 2);
+            bool leftCol = (i == 0 || i == 1);
             V2 base = track.wp[0];
             V2 side = perp(track.dir[0]);
-            c.pos = base - track.dir[0] * (3 + (i / 2) * 7) + side * ((startSlot % 2 ? 1 : -1) * 3.6f);
+            c.pos = base - track.dir[0] * (frontRow ? 4.0f : 11.5f)
+                    + side * (leftCol ? -3.4f : 3.4f);
             c.heading = std::atan2(track.dir[0].x, track.dir[0].z);
             c.nextCp = 1;
-            c.mesh = R.uploadCar(models[CARS[c.car].model], c.color);
+            c.mesh = carMesh(CARS[c.car].model, paintIdx);
             racers.push_back(std::move(c));
         }
+        // Dev/attract hook: let the AI drive the player's car so a full race can
+        // be exercised headlessly by the AR_SHOT harness.
+        if (std::getenv("AR_AUTO")) racers[0].ai = true;
         // The chase camera is rigid: place it immediately behind the car.
         Racer& start = racers[0];
         V2 sf{std::sin(start.heading), std::cos(start.heading)};
         camX = start.pos.x - sf.x * 11.5f;
         camZ = start.pos.z - sf.z * 11.5f;
-        g.state = RACE;
-        audioEngine(true);
+        setState(RACE);
+        audioSetEngine(true, 0.0f, 0.3f);
         toast("GO!", rgb(1,0.9,0.2f), 640, 220);
     }
 
@@ -473,7 +514,7 @@ struct Game::Impl {
             throttle = (inp.keys['W'] || inp.keys[VK_UP]) ? 1 : 0;
             brake = (inp.keys['S'] || inp.keys[VK_DOWN]) ? 1 : 0;
             hand = inp.keys[VK_SPACE] != 0;
-            boost = (inp.keys[VK_SHIFT]) && c.nitro > 1;
+            boost = (inp.keys[VK_SHIFT] || inp.keys[VK_LSHIFT] || inp.keys[VK_RSHIFT]) && c.nitro > 1;
         } else {
             int target = (c.nextCp + 3) % track.count();
             V2 to = track.wp[target] - c.pos;
@@ -510,7 +551,9 @@ struct Game::Impl {
         float turn = 2.05f * def.handling * speedFactor * (c.drifting ? 1.35f : 1.0f);
         c.heading += steer * turn * dt;
 
-        if (hand && c.speed > 8) {
+        // A slide needs speed *and* steering input � just tapping the handbrake
+        // at cruising speed should not light up the drift readout.
+        if (hand && c.speed > 11.5f && std::fabs(steer) > 0.15f) {
             c.drifting = true;
             c.driftCharge += dt * (0.55f + std::fabs(steer) * 0.9f) * def.drift;
             c.lateral += steer * c.speed * dt * 1.7f;
@@ -600,12 +643,8 @@ struct Game::Impl {
             p.life -= dt;
             p.p.x += p.vx * dt; p.p.z += p.vz * dt; p.y += p.vy * dt;
             p.vy -= dt * 1.2f;
-            p.size += dt * 1.4f;
+            p.size += dt * 0.9f;
         }
-        for (FloatText& f : floats) f.life -= dt;
-        floats.erase(std::remove_if(floats.begin(), floats.end(),
-                                    [](const FloatText& f) { return f.life <= 0; }), floats.end());
-
         Racer& me = racers[0];
         if (me.finished) {
             lastPlace = me.place;
@@ -616,338 +655,716 @@ struct Game::Impl {
             if (lastPlace <= 3 && SV.unlockedLevels < 5 && level + 1 >= SV.unlockedLevels)
                 SV.unlockedLevels = level + 2;
             saveGame(SV);
-            g.state = RESULTS;
-            audioEngine(false);
+            setState(RESULTS);
+            audioSetEngine(false, 0.0f, 0.0f);
             if (lastPlace == 1) audioBoost();
         }
     }
 
     void update(float dt) {
+        animT += dt;
+        lastDt = dt;
+        for (FloatText& f : floats) f.life -= dt;
+        floats.erase(std::remove_if(floats.begin(), floats.end(),
+                                    [](const FloatText& f) { return f.life <= 0; }), floats.end());
         if (pressed(VK_F11)) { SV.fullscreen ^= 1; applyFullscreen(SV.fullscreen != 0); saveGame(SV); }
         if (SV.fullscreen != (int)prevFullscreen) {
             prevFullscreen = SV.fullscreen != 0;
             applyFullscreen(prevFullscreen);
         }
-        if (g.state == RACE && pressed(VK_ESCAPE)) g.state = PAUSE;
-        else if (g.state == PAUSE && pressed(VK_ESCAPE)) g.state = RACE;
+        if (g.state == RACE && pressed(VK_ESCAPE)) setState(PAUSE);
+        else if (g.state == PAUSE && pressed(VK_ESCAPE)) setState(RACE);
         else if ((g.state == LEVELS || g.state == GARAGE || g.state == SETTINGS) && pressed(VK_ESCAPE))
-            g.state = MENU;
+            setState(MENU);
 
-        if (g.state == RACE) updateRace(dt);
+        // Arrow keys / Enter drive every menu, just like the mouse does.
+        auto navVertical = [&](int count) {
+            if (count < 1) return;
+            if (pressed(VK_DOWN) || pressed('S')) { focus = (focus + 1) % count; audioClick(); }
+            if (pressed(VK_UP) || pressed('W')) { focus = (focus + count - 1) % count; audioClick(); }
+            if (pressed(VK_RETURN) || pressed(VK_SPACE)) kbActivate = true;
+        };
+        switch (g.state) {
+            case MENU: navVertical(4); break;
+            case LEVELS: {
+                if (pressed(VK_LEFT) || pressed('A')) { focus = (focus + 4) % 5; audioClick(); }
+                if (pressed(VK_RIGHT) || pressed('D')) { focus = (focus + 1) % 5; audioClick(); }
+                if (pressed(VK_UP) || pressed('W')) { focus = (focus + 2) % 5; audioClick(); }
+                if (pressed(VK_DOWN) || pressed('S')) { focus = (focus + 3) % 5; audioClick(); }
+                if (pressed(VK_RETURN) || pressed(VK_SPACE)) kbActivate = true;
+                break;
+            }
+            case GARAGE: navVertical(6); break;
+            case SETTINGS: {
+                navVertical(5);
+                int dir = (pressed(VK_RIGHT) || pressed('D')) ? 1 : ((pressed(VK_LEFT) || pressed('A')) ? -1 : 0);
+                if (dir) {
+                    if (focus == 0) SV.masterVolume = (int)clampf(SV.masterVolume + dir * 5, 0, 100);
+                    else if (focus == 1) SV.sfxVolume = (int)clampf(SV.sfxVolume + dir * 5, 0, 100);
+                    if (focus <= 1) {
+                        audioSetVolumes(SV.masterVolume / 100.0f, SV.sfxVolume / 100.0f);
+                        saveGame(SV);
+                        audioClick();
+                    }
+                }
+                break;
+            }
+            case PAUSE: navVertical(4); break;
+            case RESULTS: navVertical(3); break;
+            default: break;
+        }
+
+        // Music follows the screen; the engine tone follows the revs.
+        int wantTheme = -1;
+        if (g.state == RACE || g.state == PAUSE || g.state == RESULTS) wantTheme = level;
+        audioSetMusic(wantTheme);
+        if (g.state == RACE && !racers.empty()) {
+            const Racer& me = racers[0];
+            bool throttle = inp.keys['W'] || inp.keys[VK_UP];
+            bool boost = me.boosting || me.miniTurbo > 0;
+            audioSetEngine(true, clampf(me.speed / 22.0f, 0, 1),
+                           boost ? 1.0f : (throttle ? 0.85f : 0.35f));
+        } else if (g.state != RACE) {
+            audioSetEngine(false, 0, 0);
+        }
+
+        if (g.state == RACE) { updateRace(dt); }
         else if (g.state == PAUSE && pressed('R')) startRace(level);
         else if (g.state == RESULTS && pressed(VK_RETURN)) {
             if (lastPlace <= 3 && level + 1 < SV.unlockedLevels) startRace(level + 1);
             else startRace(level);
-        } else if (g.state == MENU && pressed(VK_RETURN)) g.state = LEVELS;
+        } else if (g.state == MENU && pressed(VK_RETURN)) setState(LEVELS);
 
         for (int i = 0; i < 256; ++i) prevKeys[i] = inp.keys[i];
     }
 
     // ---------- UI helpers ----------
+    float animT = 0;                       // free-running clock for menu motion
+    static constexpr Color C_TEXT = rgb(0.95f, 0.97f, 1.00f);
+    static constexpr Color C_DIM  = rgb(0.60f, 0.71f, 0.87f);
+    static constexpr Color C_GOLD = rgb(1.00f, 0.86f, 0.32f);
+    static constexpr Color C_ACC  = rgb(0.32f, 0.84f, 1.00f);
+    static constexpr Color C_GOOD = rgb(0.42f, 1.00f, 0.62f);
+    static constexpr Color C_BAD  = rgb(1.00f, 0.42f, 0.42f);
+
     bool hover(float x, float y, float w, float h) const {
         return inp.mx >= x && inp.mx <= x + w && inp.my >= y && inp.my <= y + h;
     }
-    bool btn(float x, float y, float w, float h, const std::string& label, float px = 26) {
-        bool hov = hover(x, y, w, h);
-        R.rect(x + 4, y + 5, w, h, rgb(0.02f,0.02f,0.06f), 0.55f);
-        R.rect(x, y, w, h, hov ? rgb(0.18f,0.32f,0.55f) : rgb(0.09f,0.13f,0.24f), 0.96f);
-        R.frame(x, y, w, h, hov ? rgb(1,0.9f,0.35f) : rgb(0.35f,0.75f,1), 3);
-        // Renderer::text() treats y as the glyph top, so lift by ~1/3 of the
-        // font size to centre the cap-height inside the button.
-        R.text(x + w / 2, y + h / 2 - px * 0.33f, label, px, rgb(1,1,1), 1);
-        if (hov && inp.click) { inp.click = false; audioClick(); return true; }
-        return false;
-    }
-    void panel(float x, float y, float w, float h, Color c = rgb(0.06f,0.09f,0.18f)) {
-        R.rect(x + 6, y + 7, w, h, rgb(0,0,0), 0.45f);
-        R.rect(x, y, w, h, c, 0.94f);
-        R.frame(x, y, w, h, rgb(0.25f,0.65f,1), 3);
-    }
-    void statBar(float x, float y, float w, float v, Color c) {
-        R.rect(x, y, w, 13, rgb(0.12f,0.14f,0.22f));
-        R.rect(x, y, w * clampf(v, 0, 1), 13, c);
-        R.frame(x, y, w, 13, rgb(0.6f,0.7f,0.85f), 1);
+
+    // Vertical gradient quad. The 2D pass has vertex arrays switched off, so
+    // plain immediate-mode colours work here.
+    void vgrad(float x, float y, float w, float h, Color top, Color bot, float a = 1.0f) {
+        glDisable(GL_TEXTURE_2D);
+        glBegin(GL_QUADS);
+        glColor4f(top.r, top.g, top.b, a); glVertex2f(x, y); glVertex2f(x + w, y);
+        glColor4f(bot.r, bot.g, bot.b, a); glVertex2f(x + w, y + h); glVertex2f(x, y + h);
+        glEnd();
     }
 
-    // ---------- 3D background ----------
-    void drawWorld(float ex, float ey, float ez, float tx, float ty, float tz) {
+    // Horizontal fade: same colour, alpha from aLeft to aRight.
+    void hgrad(float x, float y, float w, float h, Color c, Color, float aLeft, float aRight) {
+        glDisable(GL_TEXTURE_2D);
+        glBegin(GL_QUADS);
+        glColor4f(c.r, c.g, c.b, aLeft);  glVertex2f(x, y); glVertex2f(x, y + h);
+        glColor4f(c.r, c.g, c.b, aRight); glVertex2f(x + w, y + h); glVertex2f(x + w, y);
+        glEnd();
+    }
+
+    void shadowText(float x, float y, const std::string& s, float px, Color c, int align = 0, float a = 1.0f) {
+        R.text(x + 2, y + 3, s, px, rgb(0.01f, 0.02f, 0.05f), align, 0.55f * a);
+        R.text(x, y, s, px, c, align, a);
+    }
+
+    // Fills the whole window, including the letterbox bars that appear when the
+    // window is not exactly 16:9 (otherwise stale pixels stay on screen).
+    void fillScreen(Color c, float a = 1.0f) {
+        R.rect(-400, -400, 2080, 1520, c, a);
+    }
+
+    // A 2D line with its own alpha (Renderer::line is opaque).
+    void speedLine(float x1, float y1, float x2, float y2, Color c, float thick, float a) {
+        float dx = x2 - x1, dy = y2 - y1;
+        float len = std::sqrt(dx * dx + dy * dy) + 1e-4f;
+        float px = -dy / len * thick * 0.5f, py = dx / len * thick * 0.5f;
+        glDisable(GL_TEXTURE_2D);
+        glColor4f(c.r, c.g, c.b, a);
+        glBegin(GL_QUADS);
+        glVertex2f(x1 + px, y1 + py); glVertex2f(x2 + px, y2 + py);
+        glVertex2f(x2 - px, y2 - py); glVertex2f(x1 - px, y1 - py);
+        glEnd();
+    }
+
+    // Screen background for the menu screens that are not showing a full 3D view.
+    void backdrop() {
+        vgrad(-400, -400, 2080, 1520, rgb(0.07f, 0.09f, 0.19f), rgb(0.02f, 0.03f, 0.07f));
+        // soft coloured glow in the top-left corner (many thin rings = no banding)
+        glDisable(GL_TEXTURE_2D);
+        for (int i = 0; i < 40; ++i) {
+            float k = (float)(i + 1) / 40.0f;
+            glColor4f(0.16f, 0.38f, 0.78f, 0.012f);
+            glBegin(GL_TRIANGLE_FAN);
+            glVertex2f(120, 40);
+            for (int a = 0; a <= 32; ++a) {
+                float ang = (float)a / 32.0f * 6.2831853f;
+                glVertex2f(120 + std::cos(ang) * 760.0f * k, 40 + std::sin(ang) * 520.0f * k);
+            }
+            glEnd();
+        }
+    }
+
+    void panel(float x, float y, float w, float h, Color c = rgb(0.09f, 0.13f, 0.24f), float a = 0.95f) {
+        R.rect(x + 5, y + 6, w, h, rgb(0, 0, 0), 0.35f * a);
+        vgrad(x, y, w, h, c, Color{c.r * 0.58f, c.g * 0.58f, c.b * 0.66f}, a);
+        vgrad(x + 1, y + 1, w - 2, 2, rgb(1, 1, 1), rgb(1, 1, 1), 0.16f * a);
+        R.frame(x, y, w, h, rgb(0.22f, 0.47f, 0.80f), 2);
+    }
+
+    bool btn(float x, float y, float w, float h, const std::string& label, float px = 26,
+             bool primary = true, int idx = -1) {
+        bool mouseIn = hover(x, y, w, h);
+        if (idx >= 0 && mouseIn) focus = idx;          // hovering moves the keyboard focus too
+        bool focused = (idx >= 0 && focus == idx);
+        bool hov = mouseIn || focused;
+        Color top = primary ? (hov ? rgb(0.24f, 0.52f, 0.92f) : rgb(0.14f, 0.24f, 0.45f))
+                            : (hov ? rgb(0.17f, 0.27f, 0.45f) : rgb(0.09f, 0.12f, 0.22f));
+        Color bot = primary ? (hov ? rgb(0.11f, 0.31f, 0.70f) : rgb(0.07f, 0.13f, 0.29f))
+                            : (hov ? rgb(0.10f, 0.17f, 0.31f) : rgb(0.05f, 0.07f, 0.15f));
+        R.rect(x + 2, y + 3, w, h, rgb(0, 0, 0), 0.32f);
+        vgrad(x, y, w, h, top, bot);
+        vgrad(x + 1, y + 1, w - 2, h * 0.44f, rgb(1, 1, 1), rgb(1, 1, 1), hov ? 0.13f : 0.06f);
+        R.frame(x, y, w, h, hov ? C_GOLD : rgb(0.28f, 0.52f, 0.86f), 2);
+        float ty = y + h / 2 - px * 0.36f;
+        R.text(x + w / 2 + 1, ty + 2, label, px, rgb(0, 0, 0), 1, 0.40f);
+        R.text(x + w / 2, ty, label, px, hov ? rgb(1.0f, 0.98f, 0.92f) : rgb(0.90f, 0.95f, 1.0f), 1);
+        if (focused && kbActivate) { kbActivate = false; audioClick(); return true; }
+        if (mouseIn && inp.click) { inp.click = false; audioClick(); return true; }
+        return false;
+    }
+
+    void statBar(float x, float y, float w, float h, float v, Color c) {
+        v = clampf(v, 0.0f, 1.0f);
+        R.rect(x, y, w, h, rgb(0.11f, 0.14f, 0.23f));
+        float fw = w * v;
+        if (fw > 1.0f) {
+            vgrad(x, y, fw, h, Color{c.r * 1.1f, c.g * 1.1f, c.b * 1.1f}, Color{c.r * 0.75f, c.g * 0.75f, c.b * 0.8f});
+            vgrad(x, y, fw, h * 0.45f, rgb(1, 1, 1), rgb(1, 1, 1), 0.16f);
+        }
+        R.frame(x, y, w, h, rgb(0.32f, 0.44f, 0.62f), 1);
+    }
+
+    // Small coin indicator used in the corners of the menu screens.
+    void coinChip(float rightX, float y, int coins) {
+        std::string s = std::to_string(coins);
+        float w = 96 + R.textWidth(s, 22);
+        float x = rightX - w;
+        panel(x, y, w, 40, rgb(0.11f, 0.14f, 0.24f), 0.90f);
+        R.rect(x + 12, y + 12, 16, 16, C_GOLD);
+        R.frame(x + 12, y + 12, 16, 16, rgb(0.6f, 0.45f, 0.05f), 1);
+        R.text(x + 40, y + 9, s, 22, C_GOLD);
+    }
+
+    void drawTitle(const char* title, const char* sub) {
+        shadowText(640, 34, title, 52, C_GOLD, 1);
+        if (sub) R.text(640, 96, sub, 20, C_DIM, 1);
+        // underline
+        float tw = R.textWidth(title, 52);
+        vgrad(640 - tw * 0.5f, 88, tw, 3, C_ACC, rgb(0.1f, 0.4f, 0.8f), 0.9f);
+    }
+
+    void drawFloats() {
+        for (const FloatText& f : floats)
+            shadowText(f.x, f.y - (1.6f - f.life) * 34, f.s, 40, f.c, 1, clampf(f.life * 1.4f, 0, 1));
+    }
+
+    // ---------- 3D scenes ----------
+    void drawWorld(float ex, float ey, float ez, float tx, float ty, float tz, float fov = 68.0f) {
         const TrackDef& d = track.def;
-        R.begin3D(d.skyTop, d.skyBottom);
+        R.begin3D(d.skyTop, d.skyBottom, fov);
         R.setCamera(ex, ey, ez, tx, ty, tz);
         R.drawMesh(track.ground);
         R.drawMesh(track.road);
         R.drawMesh(track.props);
     }
 
-    void drawMenuWorld() {
-        // Static elevated overview shot of the track map (no spinning camera).
+    // Slow orbit around the whole circuit, framed so the loop sits in the right
+    // two thirds of the screen (the menu column owns the left third).
+    void drawOverview(float shiftRight) {
+        float cx = (track.bx0 + track.bx1) * 0.5f;
+        float cz = (track.bz0 + track.bz1) * 0.5f;
+        float span = std::max(track.bx1 - track.bx0, track.bz1 - track.bz0) + 24.0f;
+        float radius = span * 0.5f;
+        float yaw = 0.55f + std::sin(animT * 0.22f) * 0.42f;
+        float dist = radius * 2.45f, height = radius * 1.62f;
+        float ex = cx + std::sin(yaw) * dist;
+        float ez = cz + std::cos(yaw) * dist;
+        // Slide camera and target along the camera's right vector so the track
+        // ends up off-centre without distorting the perspective.
+        float fx = cx - ex, fy = -height, fz = cz - ez;
+        float fl = std::sqrt(fx * fx + fy * fy + fz * fz) + 1e-5f;
+        fx /= fl; fz /= fl;
+        float rx = -fz, rz = fx;
+        ex += rx * shiftRight; ez += rz * shiftRight;
+        cx += rx * shiftRight; cz += rz * shiftRight;
+        // The overview camera sits far from the circuit, so the default racing
+        // haze would wash the whole map out. Push the fog band back for it.
+        R.setFog(radius * 3.4f, radius * 8.0f);
+        drawWorld(ex, height, ez, cx, 0.0f, cz);
+        R.setFog(150.0f, 420.0f);
+        V2 p = track.wp[0];
+        R.drawCar(showMesh, p.x, p.z, std::atan2(track.dir[0].x, track.dir[0].z),
+                  1.0f, SV.quality > 0, true);
+    }
+
+    // Live 3D preview inside a UI rectangle: the selected car on the grid.
+    void drawGarageView(float vx, float vy, float vw, float vh) {
+        const TrackDef& d = track.def;
+        R.begin3DView(d.skyTop, d.skyBottom, 34.0f, vx, vy, vw, vh);
+        V2 p = track.wp[track.count() / 5];
+        float camAng = std::atan2(track.dir[track.count() / 5].x, track.dir[track.count() / 5].z) + 0.95f;
+        float ex = p.x + std::sin(camAng) * 7.4f, ez = p.z + std::cos(camAng) * 7.4f;
+        R.setCamera(ex, 2.3f, ez, p.x, 1.0f, p.z);
+        R.drawMesh(track.ground);
+        R.drawMesh(track.road);
+        R.drawMesh(track.props);
+        R.drawCar(showMesh, p.x, p.z, animT * 0.45f, 1.0f, SV.quality > 0, true);
+        R.begin2D();
+        R.frame(vx - 3, vy - 3, vw + 6, vh + 6, rgb(0.24f, 0.50f, 0.85f), 3);
+        R.frame(vx - 6, vy - 6, vw + 12, vh + 12, rgb(0.10f, 0.18f, 0.34f), 3);
+    }
+
+    void drawRace() {
+        Racer& me = racers[0];
+        V2 fwd{std::sin(me.heading), std::cos(me.heading)};
+        // --- speed feel: the lens opens up and the camera drops back ---
+        float sp = clampf(me.speed / 24.0f, 0.0f, 1.0f);
+        float boosting = (me.boosting || me.miniTurbo > 0) ? 1.0f : 0.0f;
+        float k = 1.0f - std::exp(-lastDt * 5.0f);
+        camFov += ((62.0f + 15.0f * sp + 9.0f * boosting) - camFov) * k;
+        camPull += ((sp * 1.7f + boosting * 1.1f) - camPull) * k;
+        camShake += (boosting - camShake) * k;
+
+        float camDist = 11.0f + camPull;
+        camX = me.pos.x - fwd.x * camDist;
+        camZ = me.pos.z - fwd.z * camDist;
+        float cy = 4.6f - camPull * 0.25f;
+        float shake = camShake * 0.09f + sp * 0.02f;
+        float sx = std::sin(animT * 61.0f) * shake, sy2 = std::cos(animT * 47.0f) * shake;
+        drawWorld(camX + sx, cy + sy2, camZ + sy2, me.pos.x + fwd.x * (6.0f + sp * 4.0f),
+                  1.5f, me.pos.z + fwd.z * (6.0f + sp * 4.0f), camFov);
+        for (Racer& c : racers) R.drawCar(c.mesh, c.pos.x, c.pos.z, c.heading, 1.0f, SV.quality > 0, SV.quality > 0);
+        for (const Particle& p : pool)
+            if (p.life > 0) R.drawBillboard(p.p.x, p.y, p.p.z, p.size, p.c,
+                                            clampf(p.life / p.maxLife, 0, 1) * 0.34f);
+        R.begin2D();
+        drawHUD();
+    }
+
+    // ---------- HUD ----------
+    void drawMinimap(float x, float y, float size) {
+        panel(x, y, size, size, rgb(0.05f, 0.07f, 0.14f), 0.92f);
         float loX = 1e9f, hiX = -1e9f, loZ = 1e9f, hiZ = -1e9f;
         for (V2 w : track.wp) {
             loX = std::min(loX, w.x); hiX = std::max(hiX, w.x);
             loZ = std::min(loZ, w.z); hiZ = std::max(hiZ, w.z);
         }
-        float cx = (loX + hiX) * 0.5f;
-        float cz = (loZ + hiZ) * 0.5f;
-        float span = std::max(hiX - loX, hiZ - loZ);
-        float dist = std::max(120.0f, span * 0.95f);
-        float height = std::max(85.0f, span * 0.68f);
-        drawWorld(cx, height, cz - dist, cx, 0.0f, cz);
-        V2 p = track.wp[0];
-        float h = std::atan2(track.dir[0].x, track.dir[0].z);
-        R.drawCar(showMesh, p.x, p.z, h, 1.0f, SV.quality > 0, true);
-    }
-
-    void drawRace() {
-        Racer& me = racers[0];
-        // Rigid arcade chase camera locked directly behind the car.
-        V2 fwd{std::sin(me.heading), std::cos(me.heading)};
-        float camDist = 11.0f;
-        camX = me.pos.x - fwd.x * camDist;
-        camZ = me.pos.z - fwd.z * camDist;
-        float cy = 4.6f;
-        drawWorld(camX, cy, camZ, me.pos.x + fwd.x * 6.0f, 1.5f, me.pos.z + fwd.z * 6.0f);
-        for (Racer& c : racers) R.drawCar(c.mesh, c.pos.x, c.pos.z, c.heading, 1.0f, SV.quality > 0, SV.quality > 0);
-        for (const Particle& p : pool)
-            if (p.life > 0) R.drawBillboard(p.p.x, p.y, p.p.z, p.size, p.c,
-                                            clampf(p.life / p.maxLife, 0, 1) * 0.55f);
-        R.begin2D();
-        drawHUD();
+        const float PAD = 14.0f;
+        float sx = (size - 2 * PAD) / std::max(1.0f, hiX - loX);
+        float sz = (size - 2 * PAD) / std::max(1.0f, hiZ - loZ);
+        float s = std::min(sx, sz);
+        float ox = x + (size - (hiX - loX) * s) * 0.5f;
+        float oy = y + (size - (hiZ - loZ) * s) * 0.5f;
+        auto map = [&](V2 p) { return V2{ox + (p.x - loX) * s, oy + (p.z - loZ) * s}; };
+        // Track ribbon: dark casing first, then the bright line on top.
+        for (int pass = 0; pass < 2; ++pass) {
+            Color c = pass == 0 ? rgb(0.10f, 0.14f, 0.22f) : rgb(0.42f, 0.66f, 0.92f);
+            float th = pass == 0 ? 6.0f : 3.0f;
+            for (size_t i = 0; i < track.wp.size(); i += 2) {
+                V2 a = map(track.wp[i]), b = map(track.wp[(i + 2) % track.wp.size()]);
+                R.line(a.x, a.z, b.x, b.z, c, th);
+            }
+        }
+        // Start / finish tick.
+        V2 s0 = map(track.wp[0]);
+        R.rect(s0.x - 5, s0.z - 5, 10, 10, rgb(1, 1, 1));
+        auto dot = [&](V2 p) {
+            V2 q = map(p);
+            q.x = clampf(q.x, x + 6, x + size - 6);
+            q.z = clampf(q.z, y + 6, y + size - 6);
+            return q;
+        };
+        for (size_t i = 1; i < racers.size(); ++i) {
+            V2 q = dot(racers[i].pos);
+            R.rect(q.x - 4, q.z - 4, 8, 8, rgb(0.05f, 0.05f, 0.10f));
+            R.rect(q.x - 3, q.z - 3, 6, 6, racers[i].color);
+        }
+        V2 q = dot(racers[0].pos);
+        R.rect(q.x - 6, q.z - 6, 12, 12, rgb(0.04f, 0.04f, 0.08f));
+        R.rect(q.x - 4, q.z - 4, 8, 8, rgb(1.0f, 0.30f, 0.30f));
     }
 
     void drawHUD() {
         Racer& me = racers[0];
-        panel(16, 16, 226, 104);
-        R.text(30, 24, "LAP " + std::to_string(std::min(LAPS, me.lap + 1)) + "/" + std::to_string(LAPS), 28, rgb(1,1,1));
         const char* ord[4] = {"1st", "2nd", "3rd", "4th"};
-        R.text(30, 62, "POS " + std::string(ord[me.place - 1]) + " / 4", 26,
-               me.place == 1 ? rgb(1,0.9f,0.3f) : rgb(1,1,1));
-        R.text(1040, 22, "TIME " + formatTime(me.raceTime), 22, rgb(1,1,1), 1);
 
-        // Minimap.
-        float mx = 1052, my = 62, ms = 190;
-        panel(mx - 8, my - 8, ms + 16, ms + 16, rgb(0.04f,0.06f,0.12f));
-        float loX = 1e9, hiX = -1e9, loZ = 1e9, hiZ = -1e9;
-        for (V2 w : track.wp) { loX = std::min(loX, w.x); hiX = std::max(hiX, w.x); loZ = std::min(loZ, w.z); hiZ = std::max(hiZ, w.z); }
-        constexpr float PAD = 10.0f;
-        auto map = [&](V2 p) { return V2{mx + PAD + (p.x - loX) / (hiX - loX) * (ms - 2 * PAD),
-                                         my + PAD + (p.z - loZ) / (hiZ - loZ) * (ms - 2 * PAD)}; };
-        // Marker dots are clamped to the inside of the panel. Even if a car
-        // somehow leaves the corridor, its icon can never leave the minimap.
-        auto dot = [&](V2 p) {
-            V2 q = map(p);
-            q.x = clampf(q.x, mx + 5, mx + ms - 5);
-            q.z = clampf(q.z, my + 5, my + ms - 5);
-            return q;
-        };
-        for (size_t i = 0; i < track.wp.size(); i += 2) {
-            V2 a = map(track.wp[i]), b = map(track.wp[(i + 2) % track.wp.size()]);
-            R.line(a.x, a.z, b.x, b.z, rgb(0.45f,0.6f,0.8f), 3);
-        }
-        for (size_t i = 1; i < racers.size(); ++i) {
-            V2 q = dot(racers[i].pos);
-            R.rect(q.x - 4, q.z - 4, 8, 8, racers[i].color);
-        }
-        V2 q = dot(me.pos);
-        R.rect(q.x - 5, q.z - 5, 10, 10, rgb(1,0.2f,0.2f));
+        // --- top-left: lap + position ---
+        panel(20, 16, 236, 108);
+        R.text(36, 26, "LAP", 16, C_DIM);
+        R.text(36, 46, std::to_string(std::min(LAPS, me.lap + 1)) + "/" + std::to_string(LAPS), 34, C_TEXT);
+        R.text(126, 26, "POS", 16, C_DIM);
+        R.text(126, 44, std::string(ord[me.place - 1]) + " / 4", 30,
+               me.place == 1 ? C_GOLD : C_TEXT);
+        R.text(36, 92, "BEST " + (SV.bestLap[level] > 0 ? formatTime(SV.bestLap[level]) : std::string("--:--")),
+               15, C_DIM);
 
-        // Speedometer + nitro.
-        panel(16, 596, 300, 108);
+        // --- top-right: clock + minimap ---
+        panel(1002, 16, 258, 46, rgb(0.08f, 0.11f, 0.20f), 0.90f);
+        R.text(1020, 26, "TIME", 15, C_DIM);
+        R.text(1082, 20, formatTime(me.raceTime), 26, C_TEXT);
+        drawMinimap(1002, 70, 210);
+
+        // --- bottom-left: speed + nitro ---
+        panel(20, 560, 320, 140);
         int kmh = (int)(me.speed / 0.092f);
-        R.text(28, 604, std::to_string(kmh), 62, rgb(1,1,1));
-        R.text(190, 640, "KM/H", 22, rgb(0.6f,0.85f,1));
-        R.text(28, 676, "NITRO", 18, rgb(0.7f,0.85f,1));
-        statBar(100, 678, 200, me.nitro / 100,
-                me.nitro > 50 ? rgb(0.2f,1,0.8f) : rgb(1,0.55f,0.2f));
-        R.text(1160, 676, "ESC  PAUSE", 18, rgb(1,1,1), 2);
+        R.text(38, 572, std::to_string(kmh), 64, C_TEXT);
+        R.text(38 + R.textWidth(std::to_string(kmh), 64) + 10, 604, "KM/H", 20, C_ACC);
+        statBar(38, 646, 216, 16, me.speed / 24.0f, rgb(0.35f, 0.80f, 1.0f));
+        R.text(38, 672, "NITRO", 14, C_DIM);
+        statBar(96, 672, 158, 14, me.nitro / 100.0f,
+                me.nitro > 50 ? rgb(0.25f, 0.95f, 0.80f) : rgb(1.0f, 0.55f, 0.20f));
 
-        if (me.drifting) {
-            R.text(640, 470, "DRIFT!", 42, rgb(1,0.75f,0.2f), 1);
+        // --- bottom-right hint ---
+        panel(1128, 664, 132, 40, rgb(0.08f, 0.11f, 0.20f), 0.88f);
+        R.text(1194, 675, "ESC PAUSE", 15, C_DIM, 1);
+
+        // Small drift chip at the top centre with its charge meter (it used to
+        // be a big word right over the car, triggered by any handbrake tap).
+        if (me.drifting && me.driftCharge > 0.05f) {
+            float cw = 164, chh = 40;
+            float cx = 640 - cw * 0.5f, cy = 20;
+            panel(cx, cy, cw, chh, rgb(0.10f, 0.13f, 0.22f), 0.88f);
+            bool ready = me.driftCharge >= 0.75f;
+            R.text(640, cy + 6, ready ? "TURBO READY" : "DRIFTING", 15,
+                   ready ? rgb(0.35f, 1.0f, 0.85f) : rgb(1.0f, 0.82f, 0.30f), 1);
+            statBar(cx + 14, cy + 27, cw - 28, 7, clampf(me.driftCharge / 0.75f, 0, 1),
+                    ready ? rgb(0.35f, 1.0f, 0.85f) : rgb(1.0f, 0.80f, 0.30f));
         }
-        if (me.boosting || me.miniTurbo > 0) {
-            for (int i = 0; i < 18; ++i) {
-                float y = (i * 71) % VH;
-                float len = 60 + (i % 4) * 35;
-                R.line(0, y, len, y + 18, rgb(1,1,1), 2);
-                R.line(VW, y + 20, VW - len, y + 36, rgb(0.5f,0.9f,1), 2);
+        // Radial speed streaks. They ramp in with speed (not only on boost) so
+        // the last third of the speed range really reads as "fast".
+        float sp = clampf(me.speed / 24.0f, 0.0f, 1.0f);
+        float boostNow = (me.boosting || me.miniTurbo > 0) ? 1.0f : 0.0f;
+        float streak = clampf((sp - 0.55f) / 0.45f, 0.0f, 1.0f) * 0.45f + boostNow * 0.45f;
+        if (streak > 0.02f) {
+            for (int i = 0; i < 44; ++i) {
+                float ang = (float)i * 2.39996f;                 // golden angle spread
+                float ph = std::fmod(animT * (1.1f + sp) + i * 0.137f, 1.0f);
+                float r = 760.0f - ph * 380.0f;
+                float len = 34.0f + 70.0f * ph;
+                float cx0 = std::cos(ang), sy0 = std::sin(ang) * 0.72f;
+                float x1 = 640.0f + cx0 * r, y1 = 360.0f + sy0 * r;
+                float x2 = 640.0f + cx0 * (r - len), y2 = 360.0f + sy0 * (r - len);
+                if (x1 < -60 || x1 > 1340 || y1 < -60 || y1 > 780) continue;
+                if (r < 300.0f) continue;                       // keep the middle clean
+                float a = streak * (0.14f + 0.42f * ph);
+                Color c = boostNow > 0.5f ? rgb(0.65f, 0.95f, 1.0f) : rgb(1, 1, 1);
+                speedLine(x1, y1, x2, y2, c, 2.0f + 2.0f * ph, a);
             }
-            R.text(640, 520, "BOOST!", 40, rgb(0.3f,1,0.9f), 1);
         }
-        for (const FloatText& f : floats)
-            R.text(f.x, f.y - (1.6f - f.life) * 34, f.s, 40, f.c, 1, clampf(f.life * 1.4f, 0, 1));
+        if (boostNow > 0.5f) shadowText(640, 372, "BOOST!", 40, rgb(0.3f, 1, 0.9f), 1);
+        drawFloats();
     }
 
     // ---------- Screens ----------
-    void drawTitle(const char* title, const char* sub) {
-        R.text(642, 60, title, 62, rgb(0.02f,0.03f,0.08f), 1);
-        R.text(640, 56, title, 62, rgb(1,0.92f,0.35f), 1);
-        if (sub) R.text(640, 124, sub, 24, rgb(0.85f,0.93f,1), 1);
+    void drawMenu() {
+        drawOverview(-118.0f);
+        R.begin2D();
+        // Left scrim so the menu column reads over the 3D world. One quad with
+        // per-vertex alpha gives a smooth fade (stacked strips showed seams).
+        hgrad(-400, -400, 580, 1520, rgb(0.03f, 0.05f, 0.11f), rgb(0.03f, 0.05f, 0.11f), 0.96f, 0.96f);
+        hgrad(180, -400, 520, 1520, rgb(0.03f, 0.05f, 0.11f), rgb(0.03f, 0.05f, 0.11f), 0.96f, 0.0f);
+
+        shadowText(56, 62, "ANIME RACER", 68, C_GOLD);
+        vgrad(58, 146, 330, 4, C_GOLD, rgb(0.7f, 0.35f, 0.1f), 0.9f);
+        R.text(58, 162, "CELL-SHADED STREET RACING", 19, C_DIM);
+        R.text(58, 188, "100% OFFLINE  ·  NO ENGINE, NO DLLS", 17, rgb(0.45f, 0.55f, 0.72f));
+
+        if (btn(56, 244, 330, 64, "PLAY", 26, true, 0)) setState(LEVELS);
+        if (btn(56, 320, 330, 64, "GARAGE / SHOP", 24, true, 1)) setState(GARAGE);
+        if (btn(56, 396, 330, 64, "SETTINGS", 24, true, 2)) setState(SETTINGS);
+        if (btn(56, 472, 330, 64, "QUIT", 24, false, 3)) PostQuitMessage(0);
+
+        R.text(58, 566, "WASD / ARROWS   DRIVE", 16, C_DIM);
+        R.text(58, 590, "SPACE   HANDBRAKE DRIFT", 16, C_DIM);
+        R.text(58, 614, "SHIFT   NITRO BOOST", 16, C_DIM);
+        coinChip(1244, 24, SV.coins);
+        R.text(1244, 676, "v1.0", 16, rgb(0.35f, 0.42f, 0.55f), 2);
     }
 
-    void drawMenu() {
-        drawMenuWorld();
-        R.begin2D();
-        R.rect(0, 0, VW, 720, rgb(0,0,0), 0.18f);
-        drawTitle("ANIME RACER", "CELL-SHADED STREET RACING · 100% OFFLINE");
-        panel(430, 180, 420, 420);
-        if (btn(490, 220, 300, 66, "PLAY")) g.state = LEVELS;
-        if (btn(490, 300, 300, 66, "GARAGE / SHOP")) g.state = GARAGE;
-        if (btn(490, 380, 300, 66, "SETTINGS")) g.state = SETTINGS;
-        if (btn(490, 460, 300, 66, "QUIT")) PostQuitMessage(0);
-        R.text(640, 548, "WASD / ARROWS  ·  SPACE DRIFT  ·  SHIFT NITRO", 16, rgb(0.8f,0.9f,1), 1);
-        R.text(1220, 24, "COINS  " + std::to_string(SV.coins), 26, rgb(1,0.9f,0.4f), 2);
+    // Little smoothed track outline used on the level cards.
+    void trackPreview(int idx, float x, float y, float w, float h, Color c) {
+        const std::vector<V2>& ctrl = defs[idx].ctrl;
+        int n = (int)ctrl.size();
+        if (n < 3) return;
+        float loX = 1e9f, hiX = -1e9f, loZ = 1e9f, hiZ = -1e9f;
+        for (const V2& p : ctrl) {
+            loX = std::min(loX, p.x); hiX = std::max(hiX, p.x);
+            loZ = std::min(loZ, p.z); hiZ = std::max(hiZ, p.z);
+        }
+        float s = std::min(w / std::max(1.0f, hiX - loX), h / std::max(1.0f, hiZ - loZ));
+        float ox = x + (w - (hiX - loX) * s) * 0.5f;
+        float oy = y + (h - (hiZ - loZ) * s) * 0.5f;
+        auto m = [&](V2 p) { return V2{ox + (p.x - loX) * s, oy + (p.z - loZ) * s}; };
+        V2 prev = m(ctrl[0]);
+        for (int i = 0; i < n; ++i) {
+            V2 a = ctrl[(i - 1 + n) % n], b = ctrl[i], cc = ctrl[(i + 1) % n], d = ctrl[(i + 2) % n];
+            for (int k = 1; k <= 6; ++k) {
+                V2 p = m(catmull(a, b, cc, d, (float)k / 6.0f));
+                R.line(prev.x, prev.z, p.x, p.z, c, 3);
+                prev = p;
+            }
+        }
+        V2 st = m(ctrl[0]);
+        R.rect(st.x - 3, st.z - 3, 6, 6, rgb(1, 1, 1));
     }
 
     void drawLevels() {
-        drawMenuWorld();
         R.begin2D();
-        R.rect(0, 0, VW, 720, rgb(0,0,0), 0.35f);
-        drawTitle("SELECT TRACK", "Finish top 3 to unlock the next stage");
+        backdrop();
+        drawTitle("SELECT TRACK", "Finish in the top 3 to unlock the next circuit");
+        coinChip(1244, 24, SV.coins);
+
         for (int i = 0; i < 5; ++i) {
-            float x = 40 + (i % 3) * 410, y = 180 + (i / 3) * 250;
             bool locked = i >= SV.unlockedLevels;
-            panel(x, y, 380, 220, locked ? rgb(0.10f,0.10f,0.14f) : rgb(0.07f,0.11f,0.21f));
-            R.text(x + 18, y + 16, std::to_string(i + 1).c_str(), 22, rgb(1,0.85f,0.3f));
-            R.text(x + 18, y + 46, defs[i].name, 30, locked ? rgb(0.5f,0.5f,0.55f) : rgb(1,1,1));
-            R.text(x + 18, y + 88, defs[i].sub, 18, rgb(0.7f,0.8f,0.95f));
-            char b[128];
-            std::snprintf(b, sizeof(b), "1ST REWARD  %d", defs[i].reward + 500);
-            R.text(x + 18, y + 122, b, 18, rgb(1,0.9f,0.5f));
-            std::string best = SV.bestLap[i] > 0 ? formatTime(SV.bestLap[i]) : "--:--";
-            std::snprintf(b, sizeof(b), "BEST LAP  %s", best.c_str());
-            R.text(x + 18, y + 150, b, 18, rgb(0.8f,0.9f,1));
-            if (locked) R.text(x + 190, y + 180, "LOCKED", 22, rgb(1,0.4f,0.4f), 1);
-            else if (btn(x + 100, y + 176, 180, 36, "RACE", 20)) { audioClick(); startRace(i); return; }
+            float x, y;
+            if (i < 3) { x = 62.0f + i * 392.0f; y = 152.0f; }
+            else { x = 258.0f + (i - 3) * 392.0f; y = 398.0f; }
+            const float w = 372, h = 226;
+            if (hover(x, y, w, h)) focus = i;
+            bool hov = !locked && focus == i;
+            panel(x, y, w, h, locked ? rgb(0.10f, 0.11f, 0.16f) : rgb(0.09f, 0.13f, 0.24f),
+                  locked ? 0.88f : 0.95f);
+            if (hov) R.frame(x, y, w, h, C_GOLD, 2);
+
+            // stage badge
+            R.rect(x + 16, y + 14, 30, 26, locked ? rgb(0.2f, 0.2f, 0.25f) : C_GOLD);
+            R.text(x + 31, y + 18, std::to_string(i + 1), 19, rgb(0.05f, 0.06f, 0.12f), 1);
+
+            R.text(x + 58, y + 14, defs[i].name, 25, locked ? rgb(0.45f, 0.46f, 0.52f) : C_TEXT);
+            R.text(x + 18, y + 52, defs[i].sub, 15, locked ? rgb(0.38f, 0.4f, 0.46f) : C_DIM);
+
+            trackPreview(i, x + w - 100, y + 12, 86, 86,
+                         locked ? rgb(0.28f, 0.30f, 0.36f) : trackAccent(i));
+
+            char b[160];
+            std::snprintf(b, sizeof(b), "1ST PRIZE   %d", defs[i].reward + 500);
+            R.text(x + 18, y + 84, b, 16, locked ? rgb(0.4f, 0.4f, 0.46f) : rgb(1.0f, 0.88f, 0.45f));
+            std::string best = SV.bestLap[i] > 0 ? formatTime(SV.bestLap[i]) : std::string("--:--");
+            R.text(x + 18, y + 108, "BEST LAP   " + best, 16, locked ? rgb(0.4f, 0.4f, 0.46f) : rgb(0.75f, 0.86f, 1.0f));
+
+            if (locked) {
+                // Simple padlock
+                R.rect(x + 18, y + 150, 22, 18, rgb(0.5f, 0.5f, 0.58f));
+                R.frame(x + 22, y + 140, 14, 14, rgb(0.5f, 0.5f, 0.58f), 3);
+                R.text(x + 48, y + 150, "LOCKED", 18, rgb(0.62f, 0.45f, 0.45f));
+            } else if (btn(x + 18, y + 168, w - 36, 44, "RACE", 21, true, i)) {
+                startRace(i);
+                return;
+            }
         }
-        if (btn(40, 648, 160, 50, "BACK", 22)) g.state = MENU;
-        R.text(1220, 24, "COINS  " + std::to_string(SV.coins), 26, rgb(1,0.9f,0.4f), 2);
+        if (btn(48, 646, 150, 48, "BACK", 20, false, -2)) setState(MENU);
+    }
+
+    Color trackAccent(int i) const {
+        switch (i) {
+            case 0: return rgb(0.55f, 0.78f, 1.0f);
+            case 1: return rgb(1.0f, 0.62f, 0.82f);
+            case 2: return rgb(1.0f, 0.78f, 0.36f);
+            case 3: return rgb(0.35f, 0.98f, 0.95f);
+            default: return rgb(0.72f, 0.86f, 0.96f);
+        }
     }
 
     void drawGarage() {
-        drawMenuWorld();
         R.begin2D();
-        R.rect(0, 0, VW, 720, rgb(0,0,0), 0.5f);
-        drawTitle("GARAGE / SHOP", "Spend coins on faster machines · paint them your way");
-        R.text(1220, 24, "COINS  " + std::to_string(SV.coins), 26, rgb(1,0.9f,0.4f), 2);
-        panel(40, 172, 520, 500);
+        backdrop();
+        drawTitle("GARAGE / SHOP", "Spend coins on faster machines and repaint them");
+        coinChip(1244, 24, SV.coins);
+
+        // --- car list ---
+        panel(36, 148, 470, 546);
         for (int i = 0; i < 6; ++i) {
-            float y = 186 + i * 72;
+            float y = 164.0f + i * 86.0f;
             bool owned = (SV.unlockedCars >> i) & 1;
             bool sel = i == SV.selectedCar;
-            R.rect(52, y, 496, 64, sel ? rgb(0.14f,0.32f,0.55f) : rgb(0.09f,0.12f,0.22f));
-            R.frame(52, y, 496, 64, sel ? rgb(1,0.9f,0.4f) : rgb(0.2f,0.4f,0.65f), 2);
-            R.rect(62, y + 16, 32, 32, CARS[i].color);
-            R.text(108, y + 6, CARS[i].name, 26, rgb(1,1,1));
-            R.text(108, y + 36, owned ? (sel ? "EQUIPPED" : "OWNED") : ("PRICE " + std::to_string(CARS[i].price)),
-                   18, owned ? rgb(0.4f,1,0.6f) : rgb(1,0.85f,0.4f));
-            std::string label = sel ? "SELECTED" : (owned ? "EQUIP" : "BUY");
-            if (btn(430, y + 14, 108, 38, label, 18)) {
-                if (sel) { /* nothing */ }
-                else if (owned) { SV.selectedCar = i; showMesh = R.uploadCar(models[CARS[i].model], PAINT[SV.selectedColor]); }
-                else if (SV.coins >= CARS[i].price) {
-                    SV.coins -= CARS[i].price;
-                    SV.unlockedCars |= (1 << i);
-                    SV.selectedCar = i;
-                    showMesh = R.uploadCar(models[CARS[i].model], PAINT[SV.selectedColor]);
-                    toast("UNLOCKED!", rgb(1,0.9f,0.3f), 640, 560);
-                } else toast("NOT ENOUGH COINS", rgb(1,0.4f,0.4f), 640, 560);
-                saveGame(SV);
+            bool hov = hover(48, y, 446, 76);
+            vgrad(48, y, 446, 76,
+                  sel ? rgb(0.16f, 0.34f, 0.60f) : (hov ? rgb(0.12f, 0.18f, 0.30f) : rgb(0.08f, 0.11f, 0.20f)),
+                  sel ? rgb(0.09f, 0.20f, 0.40f) : rgb(0.05f, 0.07f, 0.14f));
+            R.frame(48, y, 446, 76, sel ? C_GOLD : (focus == i ? C_ACC : rgb(0.18f, 0.32f, 0.52f)),
+                    sel ? 2 : (focus == i ? 2 : 1));
+            // paint swatch
+            R.rect(60, y + 18, 40, 40, rgb(0.04f, 0.05f, 0.10f));
+            R.rect(64, y + 22, 32, 32, CARS[i].color);
+            R.frame(60, y + 18, 40, 40, rgb(0.5f, 0.6f, 0.75f), 1);
+            R.text(112, y + 10, CARS[i].name, 22, sel ? rgb(1.0f, 0.96f, 0.82f) : C_TEXT);
+            R.text(112, y + 42, owned ? (sel ? "EQUIPPED" : "OWNED") : ("PRICE " + std::to_string(CARS[i].price)),
+                   15, owned ? C_GOOD : rgb(1.0f, 0.85f, 0.42f));
+            std::string label = sel ? "IN USE" : (owned ? "EQUIP" : "BUY");
+            if (btn(340, y + 20, 140, 38, label, 16, !sel, i)) {
+                if (!sel) {
+                    if (owned) {
+                        SV.selectedCar = i;
+                        showMesh = carMesh(CARS[i].model, SV.selectedColor);
+                    } else if (SV.coins >= CARS[i].price) {
+                        SV.coins -= CARS[i].price;
+                        SV.unlockedCars |= (1 << i);
+                        SV.selectedCar = i;
+                        showMesh = carMesh(CARS[i].model, SV.selectedColor);
+                        toast("UNLOCKED!", C_GOLD, 900, 250);
+                    } else {
+                        toast("NOT ENOUGH COINS", C_BAD, 900, 250);
+                    }
+                    saveGame(SV);
+                }
             }
         }
-        panel(600, 172, 640, 500);
+
+        // --- 3D preview + stats ---
+        drawGarageView(536, 148, 700, 320);
+        panel(536, 484, 700, 210);
+
         const CarDef& cd = CARS[SV.selectedCar];
-        R.rect(618, 190, 604, 150, rgb(0.05f,0.08f,0.16f));
-        R.text(640, 204, cd.name, 34, rgb(1,0.92f,0.4f));
-        R.text(640, 248, cd.desc, 20, rgb(0.8f,0.9f,1));
-        R.text(640, 290, "PAINT", 18, rgb(0.7f,0.85f,1));
+        R.text(560, 496, cd.name, 30, C_GOLD);
+        R.text(560, 536, cd.desc, 16, C_DIM);
+        // paint swatches live in the header row, clear of the stat bars
+        R.text(896, 506, "PAINT", 14, C_DIM);
         for (int i = 0; i < 6; ++i) {
-            float x = 718 + i * 78;
-            R.rect(x, 288, 64, 28, PAINT[i]);
-            if (i == SV.selectedColor) R.frame(x, 288, 64, 28, rgb(1,1,1), 3);
-            if (hover(x, 288, 64, 28) && inp.click) {
+            float px2 = 962.0f + i * 44.0f;
+            bool hov = hover(px2, 496, 36, 22);
+            R.rect(px2, 496, 36, 22, PAINT[i]);
+            R.frame(px2, 496, 36, 22, i == SV.selectedColor ? rgb(1, 1, 1) : (hov ? C_ACC : rgb(0.35f, 0.45f, 0.6f)),
+                    i == SV.selectedColor ? 3 : 1);
+            if (hov && inp.click) {
                 inp.click = false;
                 SV.selectedColor = i;
-                showMesh = R.uploadCar(models[CARS[SV.selectedCar].model], PAINT[i]);
+                showMesh = carMesh(CARS[SV.selectedCar].model, i);
                 saveGame(SV);
                 audioClick();
             }
         }
-        R.text(620, 350, "TOP SPEED", 20, rgb(1,1,1));
-        statBar(840, 354, 360, (cd.top - 160) / 100, rgb(0.3f,0.8f,1));
-        R.text(620, 396, "ACCELERATION", 20, rgb(1,1,1));
-        statBar(840, 400, 360, (cd.accel - 6) / 4.5f, rgb(0.4f,1,0.5f));
-        R.text(620, 442, "HANDLING", 20, rgb(1,1,1));
-        statBar(840, 446, 360, (cd.handling - 0.8f) / 0.6f, rgb(1,0.85f,0.3f));
-        R.text(620, 488, "DRIFT", 20, rgb(1,1,1));
-        statBar(840, 492, 360, (cd.drift - 0.8f) / 0.9f, rgb(1,0.45f,0.8f));
-        R.text(620, 560, "Tip: drifting fills your nitro meter,", 20, rgb(0.8f,0.9f,1));
-        R.text(620, 590, "then release for a mini-turbo burst.", 20, rgb(0.8f,0.9f,1));
-        if (btn(40, 24, 150, 48, "BACK", 22)) g.state = MENU;
+
+        struct StatRow { const char* label; float v; Color c; };
+        StatRow rows[4] = {
+            {"SPEED",   (cd.top - 160) / 100.0f,      rgb(0.35f, 0.80f, 1.0f)},
+            {"ACCEL",   (cd.accel - 6.0f) / 4.5f,     rgb(0.42f, 1.0f, 0.55f)},
+            {"HANDLING",(cd.handling - 0.8f) / 0.6f,  rgb(1.0f, 0.85f, 0.30f)},
+            {"DRIFT",   (cd.drift - 0.8f) / 0.9f,     rgb(1.0f, 0.45f, 0.80f)}
+        };
+        for (int i = 0; i < 4; ++i) {
+            float y = 574.0f + i * 28.0f;
+            R.text(560, y, rows[i].label, 16, C_TEXT);
+            statBar(700, y + 2, 420, 14, rows[i].v, rows[i].c);
+            R.text(1140, y, std::to_string((int)(clampf(rows[i].v, 0, 1) * 100)), 16, C_DIM);
+        }
+
+        drawFloats();
+        if (btn(36, 24, 150, 46, "BACK", 20, false, 6)) { setState(MENU); floats.clear(); }
     }
 
     void drawSettings() {
-        drawMenuWorld();
         R.begin2D();
-        R.rect(0, 0, VW, 720, rgb(0,0,0), 0.55f);
+        backdrop();
         drawTitle("SETTINGS", "Tune the game to your machine");
-        panel(340, 180, 600, 440);
+        panel(340, 156, 600, 470);
+        int sliderIdx = 0;
         auto slider = [&](float y, const char* label, int& val) {
-            R.text(370, y, label, 24, rgb(1,1,1));
-            R.rect(370, y + 40, 500, 20, rgb(0.12f,0.14f,0.22f));
-            R.rect(370, y + 40, 500 * val / 100.0f, 20, rgb(0.2f,0.8f,1));
-            R.frame(370, y + 40, 500, 20, rgb(0.6f,0.8f,1), 2);
-            R.text(890, y + 36, std::to_string(val) + "%", 20, rgb(1,1,1));
-            if (hover(370, y + 40, 500, 20) && inp.click) {
+            int idx = sliderIdx++;
+            if (hover(372, y + 28, 536, 34)) focus = idx;
+            bool hot = (focus == idx);
+            R.text(372, y, label, 20, hot ? C_GOLD : C_TEXT);
+            R.text(908, y, std::to_string(val) + "%", 20, C_GOLD, 2);
+            if (hot) R.frame(366, y - 6, 548, 74, C_ACC, 2);
+            statBar(372, y + 34, 536, 22, val / 100.0f, rgb(0.25f, 0.75f, 1.0f));
+            // draggable knob
+            float kx = 372 + 536 * val / 100.0f;
+            R.rect(kx - 5, y + 28, 10, 34, rgb(1, 1, 1));
+            R.frame(kx - 5, y + 28, 10, 34, rgb(0.15f, 0.25f, 0.4f), 1);
+            if (hover(372, y + 28, 536, 34) && inp.click) {
                 inp.click = false;
-                val = (int)clampf((inp.mx - 370) / 500 * 100, 0, 100);
+                val = (int)clampf((inp.mx - 372) / 536.0f * 100.0f, 0, 100);
                 audioSetVolumes(SV.masterVolume / 100.0f, SV.sfxVolume / 100.0f);
                 saveGame(SV);
             }
         };
-        slider(220, "MASTER VOLUME", SV.masterVolume);
-        slider(310, "SFX VOLUME", SV.sfxVolume);
-        if (btn(370, 410, 500, 54, std::string("FULLSCREEN: ") + (SV.fullscreen ? "ON" : "OFF"), 24)) {
+        slider(188, "MASTER VOLUME", SV.masterVolume);
+        slider(272, "SFX VOLUME", SV.sfxVolume);
+
+        if (btn(372, 372, 536, 56, std::string("FULLSCREEN: ") + (SV.fullscreen ? "ON" : "OFF"), 22, false, 2)) {
             SV.fullscreen ^= 1; applyFullscreen(SV.fullscreen != 0); saveGame(SV);
         }
-        const char* q[3] = {"LOW", "MEDIUM", "HIGH"};
-        if (btn(370, 482, 500, 54, std::string("QUALITY: ") + q[SV.quality], 24)) {
+        static const char* q[3] = {"LOW", "MEDIUM", "HIGH"};
+        if (btn(372, 444, 536, 56, std::string("QUALITY: ") + q[SV.quality], 22, false, 3)) {
             SV.quality = (SV.quality + 1) % 3; saveGame(SV);
         }
-        if (btn(370, 554, 500, 48, "BACK", 22)) g.state = MENU;
+        if (btn(372, 516, 536, 56, "BACK", 22, true, 4)) setState(MENU);
+        R.text(640, 644, "F11 toggles fullscreen at any time", 16, rgb(0.45f, 0.55f, 0.72f), 1);
     }
 
     void drawPause() {
         drawRace();
         R.begin2D();
-        R.rect(0, 0, VW, 720, rgb(0,0,0), 0.65f);
+        fillScreen(rgb(0.02f, 0.03f, 0.07f), 0.68f);
         drawTitle("PAUSED", "Take a breath, then get back out there");
-        panel(430, 200, 420, 330);
-        if (btn(490, 240, 300, 60, "RESUME")) g.state = RACE;
-        if (btn(490, 316, 300, 60, "RETRY")) startRace(level);
-        if (btn(490, 392, 300, 60, "SETTINGS")) { audioEngine(false); g.state = SETTINGS; }
-        if (btn(490, 468, 300, 60, "QUIT RACE")) { audioEngine(false); g.state = MENU; }
+        panel(430, 190, 420, 340);
+        if (btn(490, 220, 300, 60, "RESUME", 24, true, 0)) setState(RACE);
+        if (btn(490, 292, 300, 60, "RETRY", 24, false, 1)) startRace(level);
+        if (btn(490, 364, 300, 60, "SETTINGS", 24, false, 2)) { audioSetEngine(false, 0, 0); setState(SETTINGS); }
+        if (btn(490, 436, 300, 60, "QUIT RACE", 24, false, 3)) { audioSetEngine(false, 0, 0); setState(MENU); }
     }
 
     void drawResults() {
-        drawMenuWorld();
         R.begin2D();
-        R.rect(0, 0, VW, 720, rgb(0,0,0), 0.55f);
+        backdrop();
         const char* ord[4] = {"1ST PLACE!", "2ND PLACE", "3RD PLACE", "4TH PLACE"};
         drawTitle(ord[lastPlace - 1], defs[level].name);
-        panel(360, 180, 560, 420);
+        panel(380, 160, 520, 460);
+
+        // big placement medallion
+        Color medal = lastPlace == 1 ? C_GOLD : (lastPlace == 2 ? rgb(0.80f, 0.84f, 0.92f)
+                                                        : (lastPlace == 3 ? rgb(0.90f, 0.62f, 0.35f)
+                                                                          : rgb(0.45f, 0.50f, 0.62f)));
+        R.rect(614, 186, 52, 52, medal);
+        R.frame(608, 180, 64, 64, rgb(0.10f, 0.14f, 0.24f), 3);
+        R.text(640, 200, std::to_string(lastPlace), 28, rgb(0.06f, 0.08f, 0.14f), 1);
+
         char b[128];
         std::snprintf(b, sizeof(b), "RACE TIME   %s", formatTime(finishTime).c_str());
-        R.text(640, 230, b, 28, rgb(1,1,1), 1);
+        R.text(640, 264, b, 24, C_TEXT, 1);
         std::snprintf(b, sizeof(b), "COINS EARNED   +%d", earned);
-        R.text(640, 276, b, 28, rgb(1,0.9f,0.4f), 1);
+        R.text(640, 306, b, 24, C_GOLD, 1);
         if (lastPlace <= 3 && SV.unlockedLevels < 5)
-            R.text(640, 322, "NEXT TRACK UNLOCKED!", 24, rgb(0.4f,1,0.6f), 1);
-        if (btn(430, 370, 420, 56, lastPlace <= 3 && level + 1 < SV.unlockedLevels ? "NEXT TRACK" : "RETRY")) {
-            if (lastPlace <= 3 && level + 1 < SV.unlockedLevels) startRace(level + 1);
+            R.text(640, 352, "NEXT TRACK UNLOCKED", 20, C_GOOD, 1);
+        R.text(640, 386, "TOTAL COINS   " + std::to_string(SV.coins), 18, C_DIM, 1);
+
+        bool hasNext = lastPlace <= 3 && level + 1 < SV.unlockedLevels;
+        if (btn(430, 428, 420, 56, hasNext ? "NEXT TRACK" : "RETRY", 24, true, 0)) {
+            if (hasNext) startRace(level + 1);
             else startRace(level);
             return;
         }
-        if (btn(430, 440, 420, 56, "GARAGE")) g.state = GARAGE;
-        if (btn(430, 510, 420, 56, "MAIN MENU")) g.state = MENU;
+        if (btn(430, 492, 420, 52, "GARAGE", 22, false, 1)) setState(GARAGE);
+        if (btn(430, 552, 420, 52, "MAIN MENU", 22, false, 2)) setState(MENU);
+    }
+
+    // Dev: jump straight to a finished race so the results screen can be
+    // screenshotted without driving three laps.
+    void debugFinish(int place, bool unlock) {
+        lastPlace = place;
+        finishTime = 84.36f;
+        earned = 750;
+        if (unlock) {
+            if (SV.unlockedLevels < 5) SV.unlockedLevels = level + 2;
+            SV.coins += earned;
+        }
     }
 
     void draw() {
@@ -968,3 +1385,13 @@ void Game::update(float dt) { if (p) p->update(dt); }
 void Game::draw() { if (p) p->draw(); }
 void Game::shutdown() { if (p) { p->shutdown(); delete p; p = nullptr; } }
 void Game::onKey(int vk, bool down) { if (p) in.keys[vk] = down; }
+void Game::debugSetScreen(const std::string& screen, int level) {
+    if (!p) return;
+    if (screen == "garage") state = GARAGE;
+    else if (screen == "levels") state = LEVELS;
+    else if (screen == "settings") state = SETTINGS;
+    else if (screen == "race") p->startRace(level);
+    else if (screen == "pause") { p->startRace(level); p->debugFinish(2, false); state = PAUSE; }
+    else if (screen == "results") { p->startRace(level); p->debugFinish(1, true); state = RESULTS; }
+    else state = MENU;
+}
