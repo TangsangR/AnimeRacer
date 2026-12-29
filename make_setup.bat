@@ -1,6 +1,6 @@
 @echo off
 setlocal
-rem Builds dist\AnimeRacer-Setup-<version>.exe with Inno Setup 6.
+rem Builds installer\AnimeRacer-Setup-<version>.exe with Inno Setup 6.
 set "ISCC=%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe"
 if not exist "%ISCC%" set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
 if not exist "%ISCC%" (
@@ -9,5 +9,5 @@ if not exist "%ISCC%" (
 )
 "%ISCC%" "%~dp0installer.iss" || exit /b 1
 echo.
-echo Setup written to dist\
+echo Setup written to installer\
 endlocal

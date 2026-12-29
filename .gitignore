@@ -12,5 +12,4 @@ audio_preview/
 tools/
 
 # installer build output
-dist/
 installer/

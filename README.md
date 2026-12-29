@@ -8,7 +8,7 @@ I wanted to make something cool from scratch, mess around with game dev basics, 
 
 Want to just play it?
 
-**Option A — installer:** grab `dist/AnimeRacer-Setup-1.1.0.exe` (or the release asset) and run it. It installs the game, adds a Start Menu shortcut and a desktop icon, and comes with an uninstaller.
+**Option A — installer:** grab `installer/AnimeRacer-Setup-1.1.0.exe` (or the release asset) and run it. It installs the game, adds a Start Menu shortcut and a desktop icon, and comes with an uninstaller.
 
 **Option B — portable:** keep `AnimeRacer.exe` and the `assets/` folder together and run `AnimeRacer.exe`.
 
@@ -51,7 +51,7 @@ An [Inno Setup](https://jrsoftware.org/isdl.php) 6 script ships in `installer.is
 make_setup.bat
 ```
 
-That compiles `installer.iss` and drops `dist\AnimeRacer-Setup-<version>.exe` next to the project. Bump `MyAppVersion` at the top of the `.iss` for a new release.
+That compiles `installer.iss` and drops `installer\AnimeRacer-Setup-<version>.exe` next to the project. Bump `MyAppVersion` at the top of the `.iss` for a new release.
 
 ## Make the installer (optional)
 
@@ -61,7 +61,7 @@ An [Inno Setup](https://jrsoftware.org/isdl.php) 6 script ships in `installer.is
 make_setup.bat
 ```
 
-That compiles `installer.iss` and drops `dist\AnimeRacer-Setup-<version>.exe` next to the project. Bump `MyAppVersion` at the top of the `.iss` for a new release.
+That compiles `installer.iss` and drops `installer\AnimeRacer-Setup-<version>.exe` next to the project. Bump `MyAppVersion` at the top of the `.iss` for a new release.
 
 ## Build it yourself (optional)
 
